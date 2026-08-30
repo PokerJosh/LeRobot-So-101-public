@@ -1,0 +1,56 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+exit/
+
+# IDE
+.vscode/
+.idea/
+
+# Logs
+*.log
+
+# Training outputs
+outputs/
+checkpoints/
+checkpoint/
+runs/
+wandb/
+work_dirs/
+logs/
+raw_data/
+videos/
+rosbag/
+bag/
+
+# Model weights
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+*.bin
+
+# Datasets / caches
+.cache/
+data/
+datasets/
+
+# Video
+*.mp4
+*.avi
+*.mkv
+
+# Archives
+*.zip
+*.tar
+*.tar.gz
+*.7z
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
+credentials*

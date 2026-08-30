@@ -1,0 +1,180 @@
+diff --git a/src/lerobot/cameras/opencv/camera_opencv.py b/src/lerobot/cameras/opencv/camera_opencv.py
+index 5345587..be4307b 100644
+--- a/src/lerobot/cameras/opencv/camera_opencv.py
++++ b/src/lerobot/cameras/opencv/camera_opencv.py
+@@ -355,12 +355,17 @@ class OpenCVCamera(Camera):
+         if self.videocapture is None:
+             raise DeviceNotConnectedError(f"{self} videocapture is not initialized")
+ 
+-        ret, frame = self.videocapture.read()
+-
+-        if not ret:
+-            raise RuntimeError(f"{self} read failed (status={ret}).")
+-
+-        return frame
++        last_ret, last_frame = False, None
++        for _ in range(3):
++            ret, frame = self.videocapture.read()
++            if ret:
++                return frame
++            last_ret, last_frame = ret, frame
++            # Some USB cameras intermittently return an empty frame under sustained load.
++            # A short retry is often enough to recover without surfacing a spurious error.
++            time.sleep(0.01)
++
++        raise RuntimeError(f"{self} read failed (status={last_ret}, frame_is_none={last_frame is None}).")
+ 
+     @check_if_not_connected
+     def read(self, color_mode: ColorMode | None = None) -> NDArray[Any]:
+diff --git a/src/lerobot/policies/factory.py b/src/lerobot/policies/factory.py
+index 501dd7a..d163d3c 100644
+--- a/src/lerobot/policies/factory.py
++++ b/src/lerobot/policies/factory.py
+@@ -292,6 +292,17 @@ def make_pre_post_processors(
+             kwargs["preprocessor_overrides"] = preprocessor_overrides
+             kwargs["postprocessor_overrides"] = postprocessor_overrides
+ 
++        # When finetuning SmolVLA from a local pretrained directory, the saved
++        # preprocessor may still point tokenizer_name to the original Hub repo.
++        # Keep the tokenizer path aligned with the effective VLM path so fully
++        # offline training works with a local model directory.
++        if isinstance(policy_cfg, SmolVLAConfig) and getattr(policy_cfg, "vlm_model_name", None):
++            preprocessor_overrides = dict(kwargs.get("preprocessor_overrides", {}))
++            tokenizer_override = dict(preprocessor_overrides.get("tokenizer_processor", {}))
++            tokenizer_override["tokenizer_name"] = policy_cfg.vlm_model_name
++            preprocessor_overrides["tokenizer_processor"] = tokenizer_override
++            kwargs["preprocessor_overrides"] = preprocessor_overrides
++
+         preprocessor = PolicyProcessorPipeline.from_pretrained(
+             pretrained_model_name_or_path=pretrained_path,
+             config_filename=kwargs.get(
+diff --git a/src/lerobot/scripts/lerobot_teleoperate.py b/src/lerobot/scripts/lerobot_teleoperate.py
+index f050d57..dd3884d 100644
+--- a/src/lerobot/scripts/lerobot_teleoperate.py
++++ b/src/lerobot/scripts/lerobot_teleoperate.py
+@@ -112,7 +112,7 @@ class TeleoperateConfig:
+     teleop: TeleoperatorConfig
+     robot: RobotConfig
+     # Limit the maximum frames per second.
+-    fps: int = 60
++    fps: int = 30
+     teleop_time_s: float | None = None
+     # Display all cameras on screen
+     display_data: bool = False
+diff --git a/src/lerobot/utils/visualization_utils.py b/src/lerobot/utils/visualization_utils.py
+index 782358c..f635b0e 100644
+--- a/src/lerobot/utils/visualization_utils.py
++++ b/src/lerobot/utils/visualization_utils.py
+@@ -12,8 +12,10 @@
+ # See the License for the specific language governing permissions and
+ # limitations under the License.
+ 
++import logging
+ import numbers
+ import os
++import socket
+ 
+ import numpy as np
+ import rerun as rr
+@@ -23,6 +25,16 @@ from lerobot.types import RobotAction, RobotObservation
+ from .constants import ACTION, ACTION_PREFIX, OBS_PREFIX, OBS_STR
+ 
+ 
++def _find_free_tcp_port() -> int:
++    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
++        sock.bind(("127.0.0.1", 0))
++        return int(sock.getsockname()[1])
++
++
++def _can_open_local_viewer() -> bool:
++    return bool(os.getenv("DISPLAY") or os.getenv("WAYLAND_DISPLAY"))
++
++
+ def init_rerun(
+     session_name: str = "lerobot_control_loop", ip: str | None = None, port: int | None = None
+ ) -> None:
+@@ -41,7 +53,30 @@ def init_rerun(
+     if ip and port:
+         rr.connect_grpc(url=f"rerun+http://{ip}:{port}/proxy")
+     else:
+-        rr.spawn(memory_limit=memory_limit)
++        grpc_port = _find_free_tcp_port()
++        try:
++            rr.spawn(port=grpc_port, memory_limit=memory_limit)
++        except Exception:
++            web_port = _find_free_tcp_port()
++            open_browser = _can_open_local_viewer()
++            logging.exception(
++                "Failed to spawn the native Rerun viewer. Falling back to the web viewer on "
++                "http://127.0.0.1:%s connected to rerun+http://127.0.0.1:%s/proxy",
++                web_port,
++                grpc_port,
++            )
++            rr.serve_web(
++                grpc_port=grpc_port,
++                web_port=web_port,
++                open_browser=open_browser,
++                server_memory_limit=memory_limit,
++            )
++            logging.info(
++                "Rerun web viewer available at http://127.0.0.1:%s and native viewer can connect to "
++                "rerun+http://127.0.0.1:%s/proxy",
++                web_port,
++                grpc_port,
++            )
+ 
+ 
+ def _is_scalar(x):
+diff --git a/tests/utils/test_visualization_utils.py b/tests/utils/test_visualization_utils.py
+index c8e5a92..a79adce 100644
+--- a/tests/utils/test_visualization_utils.py
++++ b/tests/utils/test_visualization_utils.py
+@@ -53,6 +53,8 @@ def mock_rerun(monkeypatch):
+         log=dummy_log,
+         init=lambda *a, **k: None,
+         spawn=lambda *a, **k: None,
++        serve_web=lambda *a, **k: None,
++        connect_grpc=lambda *a, **k: None,
+     )
+ 
+     # Inject fake module into sys.modules
+@@ -227,3 +229,39 @@ def test_log_rerun_data_kwargs_only(mock_rerun):
+     a = _obj_for(calls, "action.a")
+     assert type(a).__name__ == "DummyScalar"
+     assert a.value == pytest.approx(1.0)
++
++
++def test_init_rerun_uses_dynamic_local_port(mock_rerun, monkeypatch):
++    vu, _calls = mock_rerun
++    recorded = {}
++
++    monkeypatch.setattr(vu, "_find_free_tcp_port", lambda: 43210)
++    monkeypatch.setattr(vu.rr, "spawn", lambda **kwargs: recorded.update(kwargs))
++
++    vu.init_rerun("recording")
++
++    assert recorded == {"port": 43210, "memory_limit": "10%"}
++
++
++def test_init_rerun_falls_back_to_web_viewer_when_spawn_fails(mock_rerun, monkeypatch):
++    vu, _calls = mock_rerun
++    serve_calls = {}
++    ports = iter([43210, 43211])
++
++    monkeypatch.setattr(vu, "_find_free_tcp_port", lambda: next(ports))
++    monkeypatch.setattr(vu, "_can_open_local_viewer", lambda: False)
++
++    def fail_spawn(**_kwargs):
++        raise RuntimeError("spawn failed")
++
++    monkeypatch.setattr(vu.rr, "spawn", fail_spawn)
++    monkeypatch.setattr(vu.rr, "serve_web", lambda **kwargs: serve_calls.update(kwargs))
++
++    vu.init_rerun("recording")
++
++    assert serve_calls == {
++        "grpc_port": 43210,
++        "web_port": 43211,
++        "open_browser": False,
++        "server_memory_limit": "10%",
++    }

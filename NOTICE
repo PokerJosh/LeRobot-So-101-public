@@ -1,0 +1,8 @@
+This project is built on Hugging Face LeRobot (https://github.com/huggingface/lerobot),
+licensed under the Apache License, Version 2.0.
+
+Files under src/, tests/, and patches/ are derived from LeRobot v0.5.1 and retain their
+original Apache-2.0 license headers and copyright notices. The modifications made for
+the SO-101 single-arm ACT project are likewise provided under Apache-2.0.
+
+Documentation under docs/ describes the original experiments.
